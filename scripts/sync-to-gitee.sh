@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mirror public GitHub org repositories to a Gitee organization.
+# Mirror public GitHub repositories to a Gitee organization.
 # Requires: git, curl, jq, gh (optional but recommended), and a Gitee personal access token.
 set -euo pipefail
 
@@ -8,6 +8,8 @@ GITEE_ORG="${GITEE_ORG:-HyperSynapse-Network}"
 GITEE_USER="${GITEE_USER:-firefly_hsn}"
 GITEE_TOKEN="${GITEE_TOKEN:-}"
 GITEE_API="${GITEE_API:-https://gitee.com/api/v5}"
+# Extra repositories outside the GitHub org, as owner/repo (comma-separated).
+EXTRA_REPOS="${EXTRA_REPOS:-FireflyF09/HSNPhira-v2-PMP-plugin}"
 
 if [[ -z "${GITEE_TOKEN}" ]]; then
   echo "::notice::GITEE_TOKEN is empty; skipping Gitee mirror."
@@ -22,7 +24,7 @@ json=(-H "Content-Type: application/json")
 
 log() { printf '[gitee-sync] %s\n' "$*" >&2; }
 
-# Print public, non-empty GitHub org repos (one per line). Prefer gh, fall back to curl.
+# Print public, non-empty GitHub org repos as owner/repo. Prefer gh, fall back to curl.
 list_github_repos() {
   if command -v gh >/dev/null 2>&1 && gh api "orgs/${GH_ORG}/repos?per_page=100&type=public" --paginate \
       --jq '.[] | select((.size // 0) > 0) | .name' 2>/dev/null; then
@@ -46,9 +48,9 @@ list_gitee_repos() {
   done
 }
 
-# Ensure a Gitee repo exists and print its path. $1 = GitHub repo name.
+# Ensure a Gitee repo exists and print its path. $1 = short repo name, $2 = owner/repo for description.
 ensure_gitee_repo() {
-  local repo="$1" key
+  local repo="$1" full="$2" key
   key="$(printf '%s' "${repo}" | tr '[:upper:]' '[:lower:]')"
 
   local existing
@@ -58,10 +60,10 @@ ensure_gitee_repo() {
     return 0
   fi
 
-  log "create Gitee repo ${GITEE_ORG}/${repo}"
+  log "create Gitee repo ${GITEE_ORG}/${repo} (from ${full})"
   local payload body code
   payload="$(jq -n --arg name "${repo}" --arg path "${repo}" \
-    --arg desc "Mirror of github.com/${GH_ORG}/${repo}" \
+    --arg desc "Mirror of github.com/${full}" \
     '{name:$name,path:$path,private:false,description:$desc}')"
   body="${TMPDIR_ROOT}/create-${repo}.json"
   code="$(curl -sS -o "${body}" -w '%{http_code}' -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
@@ -83,12 +85,12 @@ ensure_gitee_repo() {
 }
 
 clone_mirror() {
-  local repo="$1" dest="$2" attempt
+  local full="$1" dest="$2" attempt
   for attempt in 1 2 3; do
-    if git clone --mirror "https://github.com/${GH_ORG}/${repo}.git" "${dest}"; then
+    if git clone --mirror "https://github.com/${full}.git" "${dest}"; then
       return 0
     fi
-    log "clone ${repo} failed (attempt ${attempt}); retrying"
+    log "clone ${full} failed (attempt ${attempt}); retrying"
     rm -rf "${dest}"
     sleep 5
   done
@@ -96,22 +98,29 @@ clone_mirror() {
 }
 
 mirror_one() {
-  local repo="$1" target_path mirror default_branch
-  if ! target_path="$(ensure_gitee_repo "${repo}")"; then
+  local full="$1" owner repo target_path mirror default_branch
+  owner="${full%%/*}"
+  repo="${full#*/}"
+  if [[ -z "${owner}" || -z "${repo}" || "${owner}" == "${full}" ]]; then
+    log "ERROR: invalid repository '${full}' (expected owner/repo)"
     return 1
   fi
 
-  mirror="${TMPDIR_ROOT}/${repo}.git"
+  if ! target_path="$(ensure_gitee_repo "${repo}" "${full}")"; then
+    return 1
+  fi
+
+  mirror="${TMPDIR_ROOT}/${owner}__${repo}.git"
   rm -rf "${mirror}"
-  if ! clone_mirror "${repo}" "${mirror}"; then
-    log "ERROR: clone ${repo} failed"
+  if ! clone_mirror "${full}" "${mirror}"; then
+    log "ERROR: clone ${full} failed"
     return 1
   fi
 
-  log "push ${repo} -> ${GITEE_ORG}/${target_path}"
+  log "push ${full} -> ${GITEE_ORG}/${target_path}"
   if ! git -C "${mirror}" push --mirror \
       "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_ORG}/${target_path}.git"; then
-    log "ERROR: push ${repo} failed"
+    log "ERROR: push ${full} failed"
     return 1
   fi
 
@@ -122,13 +131,36 @@ mirror_one() {
   return 0
 }
 
-mapfile -t REPOS_LIST < <(
-  if [[ -n "${REPOS:-}" ]]; then
-    printf '%s\n' "${REPOS}" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d'
-  else
-    list_github_repos
-  fi
-)
+# Build the work list: explicit REPOS, or all org repos plus EXTRA_REPOS.
+REPOS_LIST=()
+if [[ -n "${REPOS:-}" ]]; then
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] && continue
+    if [[ "${item}" == */* ]]; then
+      REPOS_LIST+=("${item}")
+    else
+      REPOS_LIST+=("${GH_ORG}/${item}")
+    fi
+  done < <(printf '%s\n' "${REPOS}" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d')
+else
+  while IFS= read -r name; do
+    [[ -n "${name}" ]] && REPOS_LIST+=("${GH_ORG}/${name}")
+  done < <(list_github_repos)
+fi
+
+while IFS= read -r item; do
+  [[ -z "${item}" ]] || REPOS_LIST+=("${item}")
+done < <(printf '%s\n' "${EXTRA_REPOS}" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sed '/^$/d')
+
+# Deduplicate while preserving order.
+declare -A seen=()
+UNIQUE_REPOS=()
+for item in "${REPOS_LIST[@]}"; do
+  [[ -n "${seen[${item}]:-}" ]] && continue
+  seen["${item}"]=1
+  UNIQUE_REPOS+=("${item}")
+done
+REPOS_LIST=("${UNIQUE_REPOS[@]}")
 
 if [[ "${#REPOS_LIST[@]}" -eq 0 ]]; then
   echo "::error::No repositories selected."
