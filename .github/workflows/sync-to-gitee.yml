@@ -27,6 +27,7 @@ jobs:
       GITEE_USER: ${{ vars.GITEE_USER || 'firefly_hsn' }}
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
       REPOS: ${{ inputs.repos }}
+      EXTRA_REPOS: ${{ vars.EXTRA_REPOS || 'FireflyF09/HSNPhira-v2-PMP-plugin' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
