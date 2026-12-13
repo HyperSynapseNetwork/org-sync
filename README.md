@@ -1,0 +1,50 @@
+# org-sync
+
+把 `HyperSynapseNetwork` GitHub 组织下的公开仓库镜像到 Gitee 组织 `HyperSynapse-Network`，并保持自动同步。
+
+## 范围
+
+- GitHub 侧：`HyperSynapseNetwork` 下所有非空公开仓库（含归档仓库）。
+- Gitee 侧：同名仓库；已存在则用 `git push --mirror` 覆盖分支与 tag，不存在则通过 Gitee API 创建。
+- 同步内容：分支、tag、提交历史；**不包含** GitHub Issues、PR、Release 说明、Actions secrets。
+- Gitee 已有但 GitHub 没有的仓库（例如 `phira`）不会被删除或修改。
+
+## 启用
+
+1. 在 Gitee 生成私人令牌（设置 → 私人令牌，勾选 `projects` 读写）。
+2. 在 GitHub 仓库 `HyperSynapseNetwork/org-sync` 添加 Actions secret：
+
+   ```sh
+   gh secret set GITEE_TOKEN --repo HyperSynapseNetwork/org-sync
+   ```
+
+   或在仓库 Settings → Secrets and variables → Actions 中添加 `GITEE_TOKEN`。
+
+3. 如 Gitee 用户名不是 `firefly_hsn`，添加仓库变量 `GITEE_USER`（Settings → Variables），或修改 workflow 的默认值。
+4. 手动触发一次：
+
+   ```sh
+   gh workflow run sync-to-gitee.yml --repo HyperSynapseNetwork/org-sync
+   ```
+
+之后每小时的第 17 分钟自动同步；也可以在 Actions 页面手动 dispatch，`repos` 输入可只同步指定仓库（逗号分隔）。
+
+## 本地一次性迁移
+
+```sh
+GITEE_TOKEN=... GITEE_USER=firefly_hsn \
+  bash scripts/sync-to-gitee.sh
+```
+
+也可以只迁移指定仓库：
+
+```sh
+GITEE_TOKEN=... REPOS="Phira-mp-plus,HSNPhira" bash scripts/sync-to-gitee.sh
+```
+
+## 限制
+
+- `git push --mirror` 会覆盖 Gitee 侧同名仓库的历史；不要直接在 Gitee 上改这些镜像仓库，改动会在下一次同步被覆盖。
+- Gitee 仓库的默认分支会在同步后按 GitHub 的 HEAD 设置。
+- 首次同步会把现有 6 个旧 Gitee 仓库更新到 GitHub 最新状态，并新建缺少的仓库。
+- 令牌只存放在 GitHub secret 中；脚本不会把令牌写入文件或日志（GitHub Actions 会自动掩码 secret）。
