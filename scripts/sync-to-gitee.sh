@@ -159,7 +159,7 @@ mirror_one() {
   default_branch="$(gh api "repos/${full}" --jq '.default_branch' 2>/dev/null || true)"
   [[ -n "${default_branch}" ]] || default_branch="$(git -C "${mirror}" symbolic-ref --short HEAD 2>/dev/null || echo main)"
   curl -sS -o /dev/null -X PATCH "${auth[@]}" "${json[@]}" \
-    -d "$(jq -n --arg b "${default_branch}" '{default_branch:$b}')" \
+    -d "$(jq -n --arg n "${target_path}" --arg b "${default_branch}" '{name:$n,default_branch:$b}')" \
     "${GITEE_API}/repos/${GITEE_ORG}/${target_path}" || true
   return 0
 }
