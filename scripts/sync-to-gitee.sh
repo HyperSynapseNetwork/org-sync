@@ -9,7 +9,7 @@ GITEE_USER="${GITEE_USER:-firefly_hsn}"
 GITEE_TOKEN="${GITEE_TOKEN:-}"
 GITEE_API="${GITEE_API:-https://gitee.com/api/v5}"
 # Extra repositories outside the GitHub org, as owner/repo (comma-separated).
-EXTRA_REPOS="${EXTRA_REPOS:-FireflyF09/HSNPhira-v2-PMP-plugin}"
+EXTRA_REPOS="${EXTRA_REPOS-FireflyF09/HSNPhira-v2-PMP-plugin}"
 
 if [[ -z "${GITEE_TOKEN}" ]]; then
   echo "::notice::GITEE_TOKEN is empty; skipping Gitee mirror."
@@ -116,6 +116,12 @@ mirror_one() {
     log "ERROR: clone ${full} failed"
     return 1
   fi
+
+  # GitHub's mirror clone includes refs/pull/*; Gitee rejects those hidden refs.
+  # Remove them before mirror-pushing branches/tags.
+  while IFS= read -r ref; do
+    [[ -n "${ref}" ]] && git -C "${mirror}" update-ref -d "${ref}" || true
+  done < <(git -C "${mirror}" for-each-ref --format='%(refname)' refs/pull refs/merge-requests 2>/dev/null || true)
 
   log "push ${full} -> ${GITEE_ORG}/${target_path}"
   if ! git -C "${mirror}" push --mirror \
