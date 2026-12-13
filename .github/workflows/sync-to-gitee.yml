@@ -1,0 +1,35 @@
+name: Sync GitHub org to Gitee
+
+on:
+  schedule:
+    # 每小时第 17 分钟；避免与整点任务拥挤
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: '仅同步这些 GitHub 仓库（逗号分隔）；留空同步组织下全部非空公开仓库'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      GH_ORG: HyperSynapseNetwork
+      GITEE_ORG: HyperSynapse-Network
+      GITEE_USER: ${{ vars.GITEE_USER || 'firefly_hsn' }}
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      REPOS: ${{ inputs.repos }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Mirror repositories
+        shell: bash
+        run: bash scripts/sync-to-gitee.sh
