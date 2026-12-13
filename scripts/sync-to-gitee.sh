@@ -84,6 +84,29 @@ ensure_gitee_repo() {
   return 1
 }
 
+# Remove Gitee protected-branch settings for existing repos so mirror push can update them.
+unprotect_gitee_branches() {
+  local target="$1" page=1 pagejson count name protected
+  while :; do
+    pagejson="${TMPDIR_ROOT}/branches-${target//\//_}-${page}.json"
+    if ! curl -fsS -m 30 "${auth[@]}" \
+        "${GITEE_API}/repos/${GITEE_ORG}/${target}/branches?per_page=100&page=${page}" > "${pagejson}"; then
+      return 0
+    fi
+    count=$(jq 'length' "${pagejson}")
+    while IFS=$'\t' read -r name protected; do
+      [[ -n "${name}" ]] || continue
+      if [[ "${protected}" == "true" ]]; then
+        log "unprotect ${GITEE_ORG}/${target}:${name}"
+        curl -sS -m 30 -o /dev/null -X DELETE "${auth[@]}" \
+          "${GITEE_API}/repos/${GITEE_ORG}/${target}/branches/${name}/protection" || true
+      fi
+    done < <(jq -r '.[] | [.name, (.protected // false)] | @tsv' "${pagejson}")
+    [[ "${count}" -lt 100 ]] && break
+    page=$((page + 1))
+  done
+}
+
 clone_mirror() {
   local full="$1" dest="$2" attempt
   for attempt in 1 2 3; do
@@ -110,6 +133,8 @@ mirror_one() {
     return 1
   fi
 
+  unprotect_gitee_branches "${target_path}"
+
   mirror="${TMPDIR_ROOT}/${owner}__${repo}.git"
   rm -rf "${mirror}"
   if ! clone_mirror "${full}" "${mirror}"; then
@@ -130,7 +155,9 @@ mirror_one() {
     return 1
   fi
 
-  default_branch="$(git -C "${mirror}" symbolic-ref --short HEAD 2>/dev/null || echo main)"
+  # Prefer the GitHub API's default branch; the mirror HEAD can be a stale branch.
+  default_branch="$(gh api "repos/${full}" --jq '.default_branch' 2>/dev/null || true)"
+  [[ -n "${default_branch}" ]] || default_branch="$(git -C "${mirror}" symbolic-ref --short HEAD 2>/dev/null || echo main)"
   curl -sS -o /dev/null -X PATCH "${auth[@]}" "${json[@]}" \
     -d "$(jq -n --arg b "${default_branch}" '{default_branch:$b}')" \
     "${GITEE_API}/repos/${GITEE_ORG}/${target_path}" || true
