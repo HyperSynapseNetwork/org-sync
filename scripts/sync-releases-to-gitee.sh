@@ -14,6 +14,13 @@ RELEASE_SYNC_DRY_RUN="${RELEASE_SYNC_DRY_RUN:-false}"
 # Cross-border uploads from GitHub runners to Gitee run at roughly 10-20 KB/s, so
 # the default mirrors the latest release's assets only; raise it for backfills.
 RELEASE_ASSET_RELEASES="${RELEASE_ASSET_RELEASES:-1}"
+# Assets larger than this many MB are skipped by default: cross-border uploads
+# from GitHub-hosted runners to Gitee are unreliable for large files. Set to 0
+# to attempt every asset, or raise it for a dedicated backfill run.
+RELEASE_MAX_ASSET_MB="${RELEASE_MAX_ASSET_MB:-10}"
+case "${RELEASE_MAX_ASSET_MB}" in
+  ''|*[!0-9]*) RELEASE_MAX_ASSET_MB=10 ;;
+esac
 # Number of release assets uploaded concurrently for one release.
 RELEASE_UPLOAD_PARALLEL="${RELEASE_UPLOAD_PARALLEL:-4}"
 case "${RELEASE_UPLOAD_PARALLEL}" in
@@ -222,7 +229,7 @@ sync_releases() {
   local full="$1" target_path="$2"
   local gh_releases gitee_releases release tag name body prerelease target_commitish
   local gid existing_name existing_body asset_name asset_url asset_count recent_count
-  local release_index=0 asset_failures=0
+  local release_index=0 asset_failures=0 skipped_assets=0
 
   gh_releases="$(github_get "repos/${full}/releases?per_page=100" 2>/dev/null || true)"
   if [[ -z "${gh_releases}" || "$(jq 'length' <<<"${gh_releases}" 2>/dev/null || echo 0)" -eq 0 ]]; then
@@ -286,26 +293,35 @@ sync_releases() {
     fi
     if [[ "${mirror_assets}" -eq 1 ]]; then
       if [[ "${DRY_RUN}" -eq 1 ]]; then
-        while IFS=$'\t' read -r asset_name asset_url; do
+        while IFS=$'\t' read -r asset_name asset_url asset_size; do
           [[ -n "${asset_name}" ]] || continue
           if [[ -n "${existing:-}" ]] && jq -e --arg n "${asset_name}" \
               '(.assets // []) | map(.name) | index($n) != null' <<<"${existing}" >/dev/null 2>&1; then
+            continue
+          fi
+          if [[ "${RELEASE_MAX_ASSET_MB}" -gt 0 && "${asset_size:-0}" -gt $(( RELEASE_MAX_ASSET_MB * 1048576 )) ]]; then
+            log "dry-run: would skip large asset ${target_path} tag=${tag} asset=${asset_name} (${asset_size} bytes > ${RELEASE_MAX_ASSET_MB} MB limit)"
             continue
           fi
           log "dry-run: would upload asset ${target_path} tag=${tag} asset=${asset_name}"
-        done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url] | @tsv' <<<"${release}")
+        done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url, (.size // 0)] | @tsv' <<<"${release}")
       elif [[ -n "${gid:-}" ]]; then
         cleanup_legacy_attachments "${target_path}" "${gid}"
         local -a pending_assets=()
-        local running=0 pending asset_name
-        while IFS=$'\t' read -r asset_name asset_url; do
+        local running=0 pending asset_name asset_size
+        while IFS=$'\t' read -r asset_name asset_url asset_size; do
           [[ -n "${asset_name}" ]] || continue
           if [[ -n "${existing:-}" ]] && jq -e --arg n "${asset_name}" \
               '(.assets // []) | map(.name) | index($n) != null' <<<"${existing}" >/dev/null 2>&1; then
             continue
           fi
+          if [[ "${RELEASE_MAX_ASSET_MB}" -gt 0 && "${asset_size:-0}" -gt $(( RELEASE_MAX_ASSET_MB * 1048576 )) ]]; then
+            log "skipping large asset ${asset_name} (${asset_size} bytes > ${RELEASE_MAX_ASSET_MB} MB limit; raise max_asset_mb or upload locally)"
+            skipped_assets=$((skipped_assets + 1))
+            continue
+          fi
           pending_assets+=("${asset_name}"$'\t'"${asset_url}")
-        done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url] | @tsv' <<<"${release}")
+        done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url, (.size // 0)] | @tsv' <<<"${release}")
         if [[ "${#pending_assets[@]}" -gt 0 ]]; then
           log "mirroring ${#pending_assets[@]} asset(s) for ${GITEE_ORG}/${target_path} ${tag} (parallel=${RELEASE_UPLOAD_PARALLEL})"
         fi
@@ -327,6 +343,9 @@ sync_releases() {
     release_index=$((release_index + 1))
   done < <(jq -c '.[] | select(.draft != true)' <<<"${gh_releases}")
 
+  if [[ "${skipped_assets}" -gt 0 ]]; then
+    warn "${skipped_assets} large asset(s) skipped for ${GITEE_ORG}/${target_path} (limit ${RELEASE_MAX_ASSET_MB} MB); upload them locally or rerun with max_asset_mb raised"
+  fi
   if [[ "${asset_failures}" -gt 0 ]]; then
     warn "${asset_failures} asset(s) failed for ${GITEE_ORG}/${target_path}; see warnings above"
   fi

@@ -18,6 +18,14 @@ on:
         description: '同步资产的最近 Release 数量（1=仅最新；3=最近 3 个；all=全部）'
         required: false
         default: '1'
+      max_asset_mb:
+        description: '单个资产大小上限（MB）；超过则跳过，0=不限制（大文件建议本地补传）'
+        required: false
+        default: '10'
+      upload_parallel:
+        description: '单 Release 并发上传资产数（大文件补传建议 1）'
+        required: false
+        default: '4'
       dry_run:
         description: '只打印将执行的 Release/元数据同步操作，不写入 Gitee'
         required: false
@@ -43,6 +51,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_SYNC: ${{ inputs.release_sync || 'true' }}
       RELEASE_ASSET_RELEASES: ${{ inputs.asset_releases || '1' }}
+      RELEASE_MAX_ASSET_MB: ${{ inputs.max_asset_mb || '10' }}
+      RELEASE_UPLOAD_PARALLEL: ${{ inputs.upload_parallel || '4' }}
       RELEASE_SYNC_DRY_RUN: ${{ inputs.dry_run || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
