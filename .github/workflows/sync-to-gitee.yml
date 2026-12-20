@@ -14,6 +14,10 @@ on:
         description: '同步 Release 与仓库元数据（true/false）'
         required: false
         default: 'true'
+      asset_releases:
+        description: '同步资产的最近 Release 数量（1=仅最新；3=最近 3 个；all=全部）'
+        required: false
+        default: '1'
       dry_run:
         description: '只打印将执行的 Release/元数据同步操作，不写入 Gitee'
         required: false
@@ -38,6 +42,7 @@ jobs:
       EXTRA_REPOS: ${{ vars.EXTRA_REPOS || 'FireflyF09/HSNPhira-v2-PMP-plugin' }}
       GH_TOKEN: ${{ github.token }}
       RELEASE_SYNC: ${{ inputs.release_sync || 'true' }}
+      RELEASE_ASSET_RELEASES: ${{ inputs.asset_releases || '1' }}
       RELEASE_SYNC_DRY_RUN: ${{ inputs.dry_run || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

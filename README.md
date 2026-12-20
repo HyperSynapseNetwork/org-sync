@@ -6,7 +6,7 @@
 
 - GitHub 侧：`HyperSynapseNetwork` 下所有非空公开仓库（含归档仓库）。
 - Gitee 侧：同名仓库；已存在则用 `git push --mirror` 覆盖分支与 tag，不存在则通过 Gitee API 创建。
-- 同步内容：分支、tag、提交历史；Release（tag 对应的名称/说明，最近 3 个 Release 的资产可上传到 Gitee）；仓库 description/homepage；**不包含** GitHub Issues、PR、Actions secrets。
+- 同步内容：分支、tag、提交历史；Release（tag 对应的名称/说明；默认上传最新 Release 的资产到 Gitee，可用 `asset_releases` 调整）；仓库 description/homepage；**不包含** GitHub Issues、PR、Actions secrets。
 - Gitee 已有但 GitHub 没有的仓库（例如 `phira`）不会被删除或修改。
 
 ## 启用
@@ -27,7 +27,7 @@
    gh workflow run sync-to-gitee.yml --repo HyperSynapseNetwork/org-sync
    ```
 
-之后每小时的第 17 分钟自动同步；也可以在 Actions 页面手动 dispatch，`repos` 输入可只同步指定仓库（逗号分隔），`release_sync` 可关闭 Release/元数据同步，`dry_run=true` 只打印将执行的操作不写入 Gitee。
+之后每小时的第 17 分钟自动同步；也可以在 Actions 页面手动 dispatch，`repos` 输入可只同步指定仓库（逗号分隔），`release_sync` 可关闭 Release/元数据同步，`asset_releases` 控制同步资产的最近 Release 数量（默认 `1`，可设 `3` 或 `all`），`dry_run=true` 只打印将执行的操作不写入 Gitee。
 
 ## 本地一次性迁移
 
@@ -48,4 +48,5 @@ GITEE_TOKEN=... REPOS="Phira-mp-plus,HSNPhira" bash scripts/sync-to-gitee.sh
 - Gitee 仓库的默认分支会在同步后按 GitHub 的 HEAD 设置。
 - 首次同步会把现有 6 个旧 Gitee 仓库更新到 GitHub 最新状态，并新建缺少的仓库。
 - 令牌只存放在 GitHub secret 中；脚本不会把令牌写入文件或日志（GitHub Actions 会自动掩码 secret）。
-- Release 资产默认只同步最近 3 个 Release（可用 `RELEASE_ASSET_RELEASES=all` 或环境变量调整）；Gitee 单文件/总配额限制可能导致个别资产上传失败，失败会以 warning 记录而不阻塞代码镜像。
+- Release 资产默认只同步最新 Release（`RELEASE_ASSET_RELEASES` 可调为 `3`/`all`）：GitHub runner 跨境上传 Gitee 约 10-20 KB/s，单个 Release 约 100 MB，完整 3 个 Release 需数小时。上传按文件大小动态设置超时并检测卡死（`--speed-limit`），默认 4 个资产并发；超过 Gitee 单附件 100 MB 的资产会跳过；失败会以 warning 记录，下次运行按附件名幂等补传，不阻塞代码镜像。
+- 仓库元数据 PATCH 需要携带 `name`（Gitee 要求，即使名称不变）；description/homepage 为空时不会覆盖 Gitee 已有值。
