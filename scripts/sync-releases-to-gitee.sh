@@ -245,6 +245,11 @@ sync_releases() {
     [[ -n "${tag}" ]] || continue
     name="$(jq -r '.name // .tag_name // ""' <<<"${release}")"
     body="$(jq -r '.body // ""' <<<"${release}")"
+    # Gitee rejects release creation with an empty body (HTTP 400); use a
+    # minimal note when the upstream Release has no description.
+    if [[ -z "${body}" ]]; then
+      body="Release ${tag}（上游 GitHub Release 未提供说明）"
+    fi
     prerelease="$(jq -r '.prerelease // false' <<<"${release}")"
     target_commitish="$(jq -r '.target_commitish // ""' <<<"${release}")"
 
@@ -262,7 +267,9 @@ sync_releases() {
           -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
           "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases")"
         if [[ "${code}" != "200" && "${code}" != "201" ]]; then
-          warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code}"
+          local detail=""
+          [[ -s "${TMPDIR_ROOT}/release-create.json" ]] && detail=" $(head -c 300 "${TMPDIR_ROOT}/release-create.json" | tr '\n' ' ')"
+          warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code}${detail}"
           release_index=$((release_index + 1))
           continue
         fi
