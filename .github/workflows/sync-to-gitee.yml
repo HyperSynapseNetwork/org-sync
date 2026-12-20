@@ -10,6 +10,14 @@ on:
         description: '仅同步这些 GitHub 仓库（逗号分隔）；留空同步组织下全部非空公开仓库'
         required: false
         default: ''
+      release_sync:
+        description: '同步 Release 与仓库元数据（true/false）'
+        required: false
+        default: 'true'
+      dry_run:
+        description: '只打印将执行的 Release/元数据同步操作，不写入 Gitee'
+        required: false
+        default: 'false'
 
 permissions:
   contents: read
@@ -29,8 +37,14 @@ jobs:
       REPOS: ${{ inputs.repos }}
       EXTRA_REPOS: ${{ vars.EXTRA_REPOS || 'FireflyF09/HSNPhira-v2-PMP-plugin' }}
       GH_TOKEN: ${{ github.token }}
+      RELEASE_SYNC: ${{ inputs.release_sync || 'true' }}
+      RELEASE_SYNC_DRY_RUN: ${{ inputs.dry_run || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Mirror repositories
         shell: bash
         run: bash scripts/sync-to-gitee.sh
+      - name: Sync releases and metadata
+        if: ${{ inputs.release_sync != 'false' }}
+        shell: bash
+        run: bash scripts/sync-releases-to-gitee.sh
