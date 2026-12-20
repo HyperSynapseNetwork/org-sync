@@ -14,15 +14,17 @@ RELEASE_SYNC_DRY_RUN="${RELEASE_SYNC_DRY_RUN:-false}"
 # Cross-border uploads from GitHub runners to Gitee run at roughly 10-20 KB/s, so
 # the default mirrors the latest release's assets only; raise it for backfills.
 RELEASE_ASSET_RELEASES="${RELEASE_ASSET_RELEASES:-1}"
-# Assets larger than this many MB are skipped by default: cross-border uploads
-# from GitHub-hosted runners to Gitee are unreliable for large files. Set to 0
-# to attempt every asset, or raise it for a dedicated backfill run.
-RELEASE_MAX_ASSET_MB="${RELEASE_MAX_ASSET_MB:-10}"
+# Assets larger than this many MB are skipped: cross-border uploads from
+# GitHub-hosted runners to Gitee are slow and large files can take a long time.
+# Default matches Gitee's 100 MB per-attachment limit; set e.g. 10 for a quick
+# metadata/small-asset run, or 0 to attempt everything.
+RELEASE_MAX_ASSET_MB="${RELEASE_MAX_ASSET_MB:-100}"
 case "${RELEASE_MAX_ASSET_MB}" in
-  ''|*[!0-9]*) RELEASE_MAX_ASSET_MB=10 ;;
+  ''|*[!0-9]*) RELEASE_MAX_ASSET_MB=100 ;;
 esac
-# Number of release assets uploaded concurrently for one release.
-RELEASE_UPLOAD_PARALLEL="${RELEASE_UPLOAD_PARALLEL:-4}"
+# Number of release assets uploaded concurrently for one release. Two streams
+# balance latency against the shared cross-border upload bandwidth.
+RELEASE_UPLOAD_PARALLEL="${RELEASE_UPLOAD_PARALLEL:-2}"
 case "${RELEASE_UPLOAD_PARALLEL}" in
   ''|*[!0-9]*) RELEASE_UPLOAD_PARALLEL=1 ;;
 esac
