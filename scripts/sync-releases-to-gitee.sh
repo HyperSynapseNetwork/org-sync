@@ -101,8 +101,11 @@ sync_metadata() {
   cur_home="$(jq -r '.homepage // ""' <<<"${current}" 2>/dev/null || true)"
 
   payload="$(jq -n --arg desc "${desc}" --arg homepage "${homepage}" \
-    'if ($homepage | length) > 0 then {description:$desc, homepage:$homepage} else {description:$desc} end')"
-  if [[ "${desc}" == "${cur_desc}" && ( -z "${homepage}" || "${homepage}" == "${cur_home}" ) ]]; then
+    '(if ($desc | length) > 0 then {description:$desc} else {} end) + (if ($homepage | length) > 0 then {homepage:$homepage} else {} end)')"
+  if [[ "${payload}" == "{}" ]]; then
+    return 0
+  fi
+  if [[ ( -z "${desc}" || "${desc}" == "${cur_desc}" ) && ( -z "${homepage}" || "${homepage}" == "${cur_home}" ) ]]; then
     return 0
   fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
