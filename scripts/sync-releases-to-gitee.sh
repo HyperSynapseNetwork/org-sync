@@ -134,17 +134,44 @@ sync_metadata() {
   fi
 }
 
+# Remove attachments left under the internal temporary name by an earlier
+# upload implementation (`asset-<release-id>-<asset-name>`), so Gitee only
+# keeps canonical asset names.
+cleanup_legacy_attachments() {
+  local target_path="$1" gid="$2" listing id name
+  listing="$(curl -fsS -m 30 "${auth[@]}" \
+    "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files?per_page=100" 2>/dev/null || true)"
+  [[ -n "${listing}" ]] || return 0
+  while IFS=$'\t' read -r id name; do
+    [[ -n "${id}" && -n "${name}" ]] || continue
+    case $name in
+      asset-"${gid}"-*)
+        if curl -fsS -m 30 -X DELETE "${auth[@]}" \
+            "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files/${id}?access_token=${GITEE_TOKEN}" >/dev/null; then
+          log "removed legacy attachment ${name} from ${GITEE_ORG}/${target_path} ${gid}"
+        else
+          warn "failed to remove legacy attachment ${name} from ${GITEE_ORG}/${target_path} ${gid}"
+        fi
+        ;;
+    esac
+  done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"${listing}" 2>/dev/null || true)
+}
+
 # Download one GitHub release asset and upload it to Gitee.
 # Cross-border uploads from GitHub runners to Gitee are slow (~10-20 KB/s), so
 # the timeout scales with the file size and stalled transfers abort early.
 mirror_asset() {
   local target_path="$1" gid="$2" tag="$3" asset_name="$4" asset_url="$5"
-  local tmpfile size upload_timeout response_file code attempt
+  local tmpdir tmpfile size upload_timeout response_file code attempt
   if [[ -z "${asset_url}" ]]; then
     warn "missing download URL for asset ${asset_name} in ${target_path} ${tag}"
     return 1
   fi
-  tmpfile="${TMPDIR_ROOT}/asset-${gid}-${asset_name//\//_}"
+  tmpdir="${TMPDIR_ROOT}/${gid}"
+  mkdir -p "${tmpdir}"
+  # Keep the local basename equal to the asset name: Gitee uses the multipart
+  # filename (and the explicit filename= attribute below) as the attachment name.
+  tmpfile="${tmpdir}/${asset_name//\//_}"
   if ! curl -fsSL -m 600 -o "${tmpfile}" "${asset_url}"; then
     warn "failed to download GitHub asset ${asset_name} (${target_path} ${tag})"
     rm -f "${tmpfile}"
@@ -164,7 +191,7 @@ mirror_asset() {
     code="$(curl -sS --connect-timeout 30 --max-time "${upload_timeout}" \
       --speed-limit 2048 --speed-time 300 \
       -o "${response_file}" -w '%{http_code}' -X POST "${auth[@]}" \
-      -F "access_token=${GITEE_TOKEN}" -F "file=@${tmpfile}" \
+      -F "access_token=${GITEE_TOKEN}" -F "file=@${tmpfile};filename=${asset_name}" \
       "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files" 2>/dev/null || true)"
     if [[ "${code}" == "200" || "${code}" == "201" ]]; then
       log "uploaded asset ${asset_name} to ${GITEE_ORG}/${target_path} ${tag}"
@@ -268,6 +295,7 @@ sync_releases() {
           log "dry-run: would upload asset ${target_path} tag=${tag} asset=${asset_name}"
         done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url] | @tsv' <<<"${release}")
       elif [[ -n "${gid:-}" ]]; then
+        cleanup_legacy_attachments "${target_path}" "${gid}"
         local -a pending_assets=()
         local running=0 pending asset_name
         while IFS=$'\t' read -r asset_name asset_url; do
