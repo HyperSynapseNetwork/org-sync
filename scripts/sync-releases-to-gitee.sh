@@ -11,7 +11,24 @@ GITEE_API="${GITEE_API:-https://gitee.com/api/v5}"
 EXTRA_REPOS="${EXTRA_REPOS-FireflyF09/HSNPhira-v2-PMP-plugin}"
 RELEASE_SYNC_DRY_RUN="${RELEASE_SYNC_DRY_RUN:-false}"
 # Number of most-recent releases whose assets are mirrored; use "all" for every release.
-RELEASE_ASSET_RELEASES="${RELEASE_ASSET_RELEASES:-3}"
+# Cross-border uploads from GitHub runners to Gitee run at roughly 10-20 KB/s, so
+# the default mirrors the latest release's assets only; raise it for backfills.
+RELEASE_ASSET_RELEASES="${RELEASE_ASSET_RELEASES:-1}"
+# Assets larger than this many MB are skipped: cross-border uploads from
+# GitHub-hosted runners to Gitee are slow and large files can take a long time.
+# Default matches Gitee's 100 MB per-attachment limit; set e.g. 10 for a quick
+# metadata/small-asset run, or 0 to attempt everything.
+RELEASE_MAX_ASSET_MB="${RELEASE_MAX_ASSET_MB:-100}"
+case "${RELEASE_MAX_ASSET_MB}" in
+  ''|*[!0-9]*) RELEASE_MAX_ASSET_MB=100 ;;
+esac
+# Number of release assets uploaded concurrently for one release. Two streams
+# balance latency against the shared cross-border upload bandwidth.
+RELEASE_UPLOAD_PARALLEL="${RELEASE_UPLOAD_PARALLEL:-2}"
+case "${RELEASE_UPLOAD_PARALLEL}" in
+  ''|*[!0-9]*) RELEASE_UPLOAD_PARALLEL=1 ;;
+esac
+[[ "${RELEASE_UPLOAD_PARALLEL}" -ge 1 ]] || RELEASE_UPLOAD_PARALLEL=1
 
 case "${RELEASE_SYNC_DRY_RUN}" in
   true|1|yes|on) DRY_RUN=1 ;;
@@ -91,6 +108,7 @@ list_gitee_releases() {
 
 sync_metadata() {
   local full="$1" target_path="$2" meta desc homepage current cur_desc cur_home payload
+  local code response_file
   meta="$(github_get "repos/${full}" 2>/dev/null || true)"
   [[ -n "${meta}" ]] || { warn "cannot read GitHub metadata for ${full}"; return 0; }
   desc="$(jq -r '.description // ""' <<<"${meta}")"
@@ -100,11 +118,10 @@ sync_metadata() {
   cur_desc="$(jq -r '.description // ""' <<<"${current}" 2>/dev/null || true)"
   cur_home="$(jq -r '.homepage // ""' <<<"${current}" 2>/dev/null || true)"
 
-  payload="$(jq -n --arg desc "${desc}" --arg homepage "${homepage}" \
-    '(if ($desc | length) > 0 then {description:$desc} else {} end) + (if ($homepage | length) > 0 then {homepage:$homepage} else {} end)')"
-  if [[ "${payload}" == "{}" ]]; then
-    return 0
-  fi
+  # Gitee requires `name` on PATCH /repos/{owner}/{repo}; a description-only
+  # body is rejected even when the name is unchanged.
+  payload="$(jq -n --arg name "${target_path}" --arg desc "${desc}" --arg homepage "${homepage}" \
+    '{name:$name} + (if ($desc | length) > 0 then {description:$desc} else {} end) + (if ($homepage | length) > 0 then {homepage:$homepage} else {} end)')"
   if [[ ( -z "${desc}" || "${desc}" == "${cur_desc}" ) && ( -z "${homepage}" || "${homepage}" == "${cur_home}" ) ]]; then
     return 0
   fi
@@ -113,17 +130,108 @@ sync_metadata() {
     return 0
   fi
   log "update ${GITEE_ORG}/${target_path} metadata"
-  if ! curl -fsS -m 30 -X PATCH "${auth[@]}" "${json[@]}" -d "${payload}" \
-      "${GITEE_API}/repos/${GITEE_ORG}/${target_path}" > /dev/null; then
-    warn "failed to update metadata for ${GITEE_ORG}/${target_path}"
+  response_file="${TMPDIR_ROOT}/metadata-patch-${target_path//\//_}.json"
+  code="$(curl -sS -m 60 -o "${response_file}" -w '%{http_code}' \
+    -X PATCH "${auth[@]}" "${json[@]}" -d "${payload}" \
+    "${GITEE_API}/repos/${GITEE_ORG}/${target_path}" 2>/dev/null || true)"
+  if [[ "${code}" != "200" && "${code}" != "201" ]]; then
+    local detail=""
+    [[ -s "${response_file}" ]] && detail=" $(head -c 300 "${response_file}" | tr '\n' ' ')"
+    warn "failed to update metadata for ${GITEE_ORG}/${target_path}: HTTP ${code:-000}${detail}"
+  else
+    log "updated metadata for ${GITEE_ORG}/${target_path}"
   fi
+}
+
+# Remove attachments left under the internal temporary name by an earlier
+# upload implementation (`asset-<release-id>-<asset-name>`), so Gitee only
+# keeps canonical asset names.
+cleanup_legacy_attachments() {
+  local target_path="$1" gid="$2" listing id name
+  listing="$(curl -fsS -m 30 "${auth[@]}" \
+    "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files?per_page=100" 2>/dev/null || true)"
+  [[ -n "${listing}" ]] || return 0
+  while IFS=$'\t' read -r id name; do
+    [[ -n "${id}" && -n "${name}" ]] || continue
+    case $name in
+      asset-"${gid}"-*)
+        if curl -fsS -m 30 -X DELETE "${auth[@]}" \
+            "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files/${id}?access_token=${GITEE_TOKEN}" >/dev/null; then
+          log "removed legacy attachment ${name} from ${GITEE_ORG}/${target_path} ${gid}"
+        else
+          warn "failed to remove legacy attachment ${name} from ${GITEE_ORG}/${target_path} ${gid}"
+        fi
+        ;;
+    esac
+  done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"${listing}" 2>/dev/null || true)
+}
+
+# Download one GitHub release asset and upload it to Gitee.
+# Cross-border uploads from GitHub runners to Gitee are slow (~10-20 KB/s), so
+# the timeout scales with the file size and stalled transfers abort early.
+mirror_asset() {
+  local target_path="$1" gid="$2" tag="$3" asset_name="$4" asset_url="$5"
+  local tmpdir tmpfile size upload_timeout response_file code attempt
+  if [[ -z "${asset_url}" ]]; then
+    warn "missing download URL for asset ${asset_name} in ${target_path} ${tag}"
+    return 1
+  fi
+  tmpdir="${TMPDIR_ROOT}/${gid}"
+  mkdir -p "${tmpdir}"
+  # Keep the local basename equal to the asset name: Gitee uses the multipart
+  # filename (and the explicit filename= attribute below) as the attachment name.
+  tmpfile="${tmpdir}/${asset_name//\//_}"
+  if ! curl -fsSL -m 600 -o "${tmpfile}" "${asset_url}"; then
+    warn "failed to download GitHub asset ${asset_name} (${target_path} ${tag})"
+    rm -f "${tmpfile}"
+    return 1
+  fi
+  size="$(wc -c < "${tmpfile}" | tr -d ' ')"
+  if [[ "${size}" -gt 104857600 ]]; then
+    warn "skipping asset ${asset_name} (${size} bytes): exceeds Gitee's 100 MB attachment limit"
+    rm -f "${tmpfile}"
+    return 1
+  fi
+  upload_timeout=$(( size / 5120 + 600 ))
+  [[ "${upload_timeout}" -lt 900 ]] && upload_timeout=900
+  [[ "${upload_timeout}" -gt 7200 ]] && upload_timeout=7200
+  response_file="${TMPDIR_ROOT}/asset-upload-${gid}-${asset_name//\//_}.json"
+  for attempt in 1 2; do
+    code="$(curl -sS --connect-timeout 30 --max-time "${upload_timeout}" \
+      --speed-limit 2048 --speed-time 300 \
+      -o "${response_file}" -w '%{http_code}' -X POST "${auth[@]}" \
+      -F "access_token=${GITEE_TOKEN}" -F "file=@${tmpfile};filename=${asset_name}" \
+      "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files" 2>/dev/null || true)"
+    if [[ "${code}" == "200" || "${code}" == "201" ]]; then
+      log "uploaded asset ${asset_name} to ${GITEE_ORG}/${target_path} ${tag}"
+      rm -f "${tmpfile}"
+      return 0
+    fi
+    # A timed-out request may still have been stored by Gitee; check before retrying.
+    if curl -fsS -m 30 "${auth[@]}" \
+        "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files?per_page=100" 2>/dev/null \
+        | jq -e --arg n "${asset_name}" 'map(.name) | index($n) != null' >/dev/null 2>&1; then
+      log "uploaded asset ${asset_name} to ${GITEE_ORG}/${target_path} ${tag} (confirmed after timeout)"
+      rm -f "${tmpfile}"
+      return 0
+    fi
+    if [[ "${attempt}" -lt 2 ]]; then
+      log "asset upload attempt ${attempt} for ${asset_name} failed (HTTP ${code:-000}); retrying"
+      sleep 10
+    fi
+  done
+  local detail=""
+  [[ -s "${response_file}" ]] && detail=" $(head -c 300 "${response_file}" | tr '\n' ' ')"
+  warn "failed to upload asset ${asset_name} to Gitee (${target_path} ${tag}): HTTP ${code:-000}${detail}"
+  rm -f "${tmpfile}"
+  return 1
 }
 
 sync_releases() {
   local full="$1" target_path="$2"
   local gh_releases gitee_releases release tag name body prerelease target_commitish
   local gid existing_name existing_body asset_name asset_url asset_count recent_count
-  local release_index=0 asset_failures=0
+  local release_index=0 asset_failures=0 skipped_assets=0
 
   gh_releases="$(github_get "repos/${full}/releases?per_page=100" 2>/dev/null || true)"
   if [[ -z "${gh_releases}" || "$(jq 'length' <<<"${gh_releases}" 2>/dev/null || echo 0)" -eq 0 ]]; then
@@ -137,6 +245,11 @@ sync_releases() {
     [[ -n "${tag}" ]] || continue
     name="$(jq -r '.name // .tag_name // ""' <<<"${release}")"
     body="$(jq -r '.body // ""' <<<"${release}")"
+    # Gitee rejects release creation with an empty body (HTTP 400); use a
+    # minimal note when the upstream Release has no description.
+    if [[ -z "${body}" ]]; then
+      body="Release ${tag}（上游 GitHub Release 未提供说明）"
+    fi
     prerelease="$(jq -r '.prerelease // false' <<<"${release}")"
     target_commitish="$(jq -r '.target_commitish // ""' <<<"${release}")"
 
@@ -154,7 +267,9 @@ sync_releases() {
           -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
           "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases")"
         if [[ "${code}" != "200" && "${code}" != "201" ]]; then
-          warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code}"
+          local detail=""
+          [[ -s "${TMPDIR_ROOT}/release-create.json" ]] && detail=" $(head -c 300 "${TMPDIR_ROOT}/release-create.json" | tr '\n' ' ')"
+          warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code}${detail}"
           release_index=$((release_index + 1))
           continue
         fi
@@ -186,45 +301,60 @@ sync_releases() {
       mirror_assets=1
     fi
     if [[ "${mirror_assets}" -eq 1 ]]; then
-      asset_count="$(jq '(.assets // []) | length' <<<"${release}")"
-      if [[ "${asset_count}" -gt 0 && -n "${gid:-}" || "${DRY_RUN}" -eq 1 ]]; then
-        while IFS=$'\t' read -r asset_name asset_url; do
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        while IFS=$'\t' read -r asset_name asset_url asset_size; do
           [[ -n "${asset_name}" ]] || continue
           if [[ -n "${existing:-}" ]] && jq -e --arg n "${asset_name}" \
               '(.assets // []) | map(.name) | index($n) != null' <<<"${existing}" >/dev/null 2>&1; then
             continue
           fi
-          if [[ "${DRY_RUN}" -eq 1 ]]; then
-            log "dry-run: would upload asset ${target_path} tag=${tag} asset=${asset_name}"
+          if [[ "${RELEASE_MAX_ASSET_MB}" -gt 0 && "${asset_size:-0}" -gt $(( RELEASE_MAX_ASSET_MB * 1048576 )) ]]; then
+            log "dry-run: would skip large asset ${target_path} tag=${tag} asset=${asset_name} (${asset_size} bytes > ${RELEASE_MAX_ASSET_MB} MB limit)"
             continue
           fi
-          if [[ -z "${asset_url}" ]]; then
-            warn "missing download URL for asset ${asset_name} in ${full} ${tag}"
-            asset_failures=$((asset_failures + 1))
+          log "dry-run: would upload asset ${target_path} tag=${tag} asset=${asset_name}"
+        done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url, (.size // 0)] | @tsv' <<<"${release}")
+      elif [[ -n "${gid:-}" ]]; then
+        cleanup_legacy_attachments "${target_path}" "${gid}"
+        local -a pending_assets=()
+        local running=0 pending asset_name asset_size
+        while IFS=$'\t' read -r asset_name asset_url asset_size; do
+          [[ -n "${asset_name}" ]] || continue
+          if [[ -n "${existing:-}" ]] && jq -e --arg n "${asset_name}" \
+              '(.assets // []) | map(.name) | index($n) != null' <<<"${existing}" >/dev/null 2>&1; then
             continue
           fi
-          local tmpfile
-          tmpfile="${TMPDIR_ROOT}/${asset_name//\//_}"
-          if ! curl -fsSL -m 600 -o "${tmpfile}" "${asset_url}"; then
-            warn "failed to download GitHub asset ${asset_name} (${full} ${tag})"
-            asset_failures=$((asset_failures + 1))
+          if [[ "${RELEASE_MAX_ASSET_MB}" -gt 0 && "${asset_size:-0}" -gt $(( RELEASE_MAX_ASSET_MB * 1048576 )) ]]; then
+            log "skipping large asset ${asset_name} (${asset_size} bytes > ${RELEASE_MAX_ASSET_MB} MB limit; raise max_asset_mb or upload locally)"
+            skipped_assets=$((skipped_assets + 1))
             continue
           fi
-          if ! curl -fsS -m 600 -X POST "${auth[@]}" \
-              -F "access_token=${GITEE_TOKEN}" -F "file=@${tmpfile}" \
-              "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}/attach_files" > /dev/null; then
-            warn "failed to upload asset ${asset_name} to Gitee (${target_path} ${tag})"
-            asset_failures=$((asset_failures + 1))
-          else
-            log "uploaded asset ${asset_name} to ${GITEE_ORG}/${target_path} ${tag}"
+          pending_assets+=("${asset_name}"$'\t'"${asset_url}")
+        done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url, (.size // 0)] | @tsv' <<<"${release}")
+        if [[ "${#pending_assets[@]}" -gt 0 ]]; then
+          log "mirroring ${#pending_assets[@]} asset(s) for ${GITEE_ORG}/${target_path} ${tag} (parallel=${RELEASE_UPLOAD_PARALLEL})"
+        fi
+        for pending in "${pending_assets[@]}"; do
+          IFS=$'\t' read -r asset_name asset_url <<<"${pending}"
+          mirror_asset "${target_path}" "${gid}" "${tag}" "${asset_name}" "${asset_url}" &
+          running=$((running + 1))
+          if [[ "${running}" -ge "${RELEASE_UPLOAD_PARALLEL}" ]]; then
+            wait -n || asset_failures=$((asset_failures + 1))
+            running=$((running - 1))
           fi
-          rm -f "${tmpfile}"
-        done < <(jq -r '(.assets // [])[] | [.name, .browser_download_url] | @tsv' <<<"${release}")
+        done
+        while [[ "${running}" -gt 0 ]]; do
+          wait -n || asset_failures=$((asset_failures + 1))
+          running=$((running - 1))
+        done
       fi
     fi
     release_index=$((release_index + 1))
   done < <(jq -c '.[] | select(.draft != true)' <<<"${gh_releases}")
 
+  if [[ "${skipped_assets}" -gt 0 ]]; then
+    warn "${skipped_assets} large asset(s) skipped for ${GITEE_ORG}/${target_path} (limit ${RELEASE_MAX_ASSET_MB} MB); upload them locally or rerun with max_asset_mb raised"
+  fi
   if [[ "${asset_failures}" -gt 0 ]]; then
     warn "${asset_failures} asset(s) failed for ${GITEE_ORG}/${target_path}; see warnings above"
   fi
