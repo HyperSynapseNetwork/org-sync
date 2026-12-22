@@ -27,7 +27,7 @@
    gh workflow run sync-to-gitee.yml --repo HyperSynapseNetwork/org-sync
    ```
 
-之后每小时的第 17 分钟自动同步；也可以在 Actions 页面手动 dispatch，`repos` 输入可只同步指定仓库（逗号分隔），`release_sync` 可关闭 Release/元数据同步，`asset_releases` 控制同步资产的最近 Release 数量（默认 `1`，可设 `3` 或 `all`），`max_asset_mb` 控制单资产大小上限（默认 `100`，`0` 为不限制；只想快速同步 Release 说明/小资产时设 `10`），`upload_parallel` 控制并发上传数（默认 `2`），`dry_run=true` 只打印将执行的操作不写入 Gitee。
+之后每小时的第 17 分钟自动同步；也可以在 Actions 页面手动 dispatch，`repos` 输入可只同步指定仓库（逗号分隔），`release_sync` 可关闭 Release/元数据同步，`asset_releases` 控制同步资产的最近 Release 数量（默认 `1`，可设 `3` 或 `all`），`max_asset_mb` 控制单资产大小上限（默认 `100`，`0` 为不限制；只想快速同步 Release 说明/小资产时设 `10`），`upload_parallel` 控制并发上传数（默认 `2`），`rebuild_releases=true` 删除并重建目标仓库的 Gitee Release（修复顺序，破坏性、会重传资产），`dry_run=true` 只打印将执行的操作不写入 Gitee。
 
 ## 本地一次性迁移
 
@@ -41,6 +41,13 @@ GITEE_TOKEN=... GITEE_USER=firefly_hsn \
 ```sh
 GITEE_TOKEN=... REPOS="Phira-mp-plus,HSNPhira" bash scripts/sync-to-gitee.sh
 ```
+
+## Release 顺序（Gitee 页面 / 最新版）
+
+- Gitee 的 Release 列表、页面排序与 `/releases/latest` 以**创建时间**为准：页面按 `created_at` 降序（最新创建的排最前，并标“最新版”），API `GET /releases` 按 `created_at` 升序返回（最早创建的在前）。这与 GitHub 按发布时间/版本新旧的顺序不同。
+- 因此脚本按 GitHub `created_at`（回退 `published_at`）**升序**处理 Release（旧 → 新）：新仓库首次同步、或之后补建缺失的旧 Release 时，创建顺序都是旧→新，Gitee 页面就会显示新→旧，`/releases/latest` 指向最新版本。
+- 若历史同步已经把顺序建错（例如先建最新版、之后再补旧版本），用 `rebuild_releases=true` 手动 dispatch（或本地 `RELEASE_REBUILD_RELEASES=true`）：脚本会删除目标仓库的全部 Gitee Release（**保留 git tag**），再按旧→新重建；有资产的 Release 会重新上传资产（大文件跨境耗时，建议先用 `max_asset_mb=10` 快速重建顺序，再单独 backfill 大资产）。该模式破坏性，仅手动使用，不随定时任务启用。
+- 只更新已有 Release 的标题/说明不会改变其 `created_at`；正常同步不会重建已存在且顺序正确的 Release。
 
 ## 限制
 

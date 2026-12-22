@@ -26,6 +26,10 @@ on:
         description: '单 Release 并发上传资产数（跨境上传建议 1-2）'
         required: false
         default: '2'
+      rebuild_releases:
+        description: '重建 Release 顺序：删除后按上游时间旧→新重建（破坏性；用于修复 Gitee 页面顺序；会重传资产）'
+        required: false
+        default: 'false'
       dry_run:
         description: '只打印将执行的 Release/元数据同步操作，不写入 Gitee'
         required: false
@@ -53,6 +57,7 @@ jobs:
       RELEASE_ASSET_RELEASES: ${{ inputs.asset_releases || '1' }}
       RELEASE_MAX_ASSET_MB: ${{ inputs.max_asset_mb || '100' }}
       RELEASE_UPLOAD_PARALLEL: ${{ inputs.upload_parallel || '2' }}
+      RELEASE_REBUILD_RELEASES: ${{ inputs.rebuild_releases || 'false' }}
       RELEASE_SYNC_DRY_RUN: ${{ inputs.dry_run || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
