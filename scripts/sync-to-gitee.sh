@@ -34,13 +34,28 @@ list_github_repos() {
     | jq -r '.[] | select((.size // 0) > 0) | .name'
 }
 
+# Gitee API requests from GitHub runners intermittently fail with resets or
+# timeouts; retry transient errors before giving up.
+gitee_get_to_file() {
+  local url="$1" out="$2" attempt
+  for attempt in 1 2 3 4; do
+    if curl -fsS --connect-timeout 10 -m 30 "${auth[@]}" "${url}" > "${out}" 2>/dev/null; then
+      return 0
+    fi
+    sleep $((attempt * 2))
+  done
+  return 1
+}
+
 # Print existing Gitee org repos: JSON lines {name,path}.
 list_gitee_repos() {
   local page=1 count pagejson
   while :; do
     pagejson="${TMPDIR_ROOT}/gitee-page-${page}.json"
-    curl -fsS "${auth[@]}" \
-      "${GITEE_API}/orgs/${GITEE_ORG}/repos?per_page=100&page=${page}" > "${pagejson}"
+    gitee_get_to_file "${GITEE_API}/orgs/${GITEE_ORG}/repos?per_page=100&page=${page}" "${pagejson}" || {
+      log "ERROR: cannot list Gitee org repositories (page ${page})"
+      return 1
+    }
     jq -c '.[] | {name: .name, path: .path}' "${pagejson}"
     count=$(jq 'length' "${pagejson}")
     [[ "${count}" -lt 100 ]] && break
@@ -66,21 +81,31 @@ ensure_gitee_repo() {
     --arg desc "Mirror of github.com/${full}" \
     '{name:$name,path:$path,private:false,description:$desc}')"
   body="${TMPDIR_ROOT}/create-${repo}.json"
-  code="$(curl -sS -o "${body}" -w '%{http_code}' -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
-    "${GITEE_API}/orgs/${GITEE_ORG}/repos")"
+  local attempt
+  for attempt in 1 2 3; do
+    code="$(curl -sS --connect-timeout 10 -m 30 -o "${body}" -w '%{http_code}' -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
+      "${GITEE_API}/orgs/${GITEE_ORG}/repos" 2>/dev/null || true)"
+    [[ "${code}" == "200" || "${code}" == "201" ]] && break
+    [[ -n "${code}" && "${code}" != "000" ]] && break
+    sleep $((attempt * 2))
+  done
   if [[ "${code}" == "200" || "${code}" == "201" ]]; then
     jq -r '.path // .name' "${body}"
     return 0
   fi
 
   # Gitee may report an existing repo under a different case/path.
-  code="$(curl -sS -o "${body}" -w '%{http_code}' "${auth[@]}" "${GITEE_API}/repos/${GITEE_ORG}/${repo}")"
+  for attempt in 1 2 3; do
+    code="$(curl -sS --connect-timeout 10 -m 30 -o "${body}" -w '%{http_code}' "${auth[@]}" "${GITEE_API}/repos/${GITEE_ORG}/${repo}" 2>/dev/null || true)"
+    [[ "${code}" == "200" ]] && break
+    sleep $((attempt * 2))
+  done
   if [[ "${code}" == "200" ]]; then
     jq -r '.path // .name' "${body}"
     return 0
   fi
 
-  log "ERROR: cannot create ${repo}: HTTP ${code} $(head -c 300 "${body}")"
+  log "ERROR: cannot create ${repo}: HTTP ${code:-000} $(head -c 300 "${body}" 2>/dev/null)"
   return 1
 }
 
@@ -149,8 +174,17 @@ mirror_one() {
   done < <(git -C "${mirror}" for-each-ref --format='%(refname)' refs/pull refs/merge-requests 2>/dev/null || true)
 
   log "push ${full} -> ${GITEE_ORG}/${target_path}"
-  if ! git -C "${mirror}" push --mirror \
-      "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_ORG}/${target_path}.git"; then
+  local push_attempt push_ok=0
+  for push_attempt in 1 2 3; do
+    if git -C "${mirror}" push --mirror \
+        "https://${GITEE_USER}:${GITEE_TOKEN}@gitee.com/${GITEE_ORG}/${target_path}.git"; then
+      push_ok=1
+      break
+    fi
+    log "push ${full} failed (attempt ${push_attempt}); retrying"
+    sleep 5
+  done
+  if [[ "${push_ok}" -ne 1 ]]; then
     log "ERROR: push ${full} failed"
     return 1
   fi

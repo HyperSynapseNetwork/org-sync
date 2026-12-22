@@ -27,7 +27,7 @@
    gh workflow run sync-to-gitee.yml --repo HyperSynapseNetwork/org-sync
    ```
 
-之后每小时的第 17 分钟自动同步；也可以在 Actions 页面手动 dispatch，`repos` 输入可只同步指定仓库（逗号分隔），`release_sync` 可关闭 Release/元数据同步，`asset_releases` 控制同步资产的最近 Release 数量（默认 `1`，可设 `3` 或 `all`），`max_asset_mb` 控制单资产大小上限（默认 `100`，`0` 为不限制；只想快速同步 Release 说明/小资产时设 `10`），`upload_parallel` 控制并发上传数（默认 `2`），`rebuild_releases=true` 删除并重建目标仓库的 Gitee Release（修复顺序，破坏性、会重传资产），`dry_run=true` 只打印将执行的操作不写入 Gitee。
+之后每小时的第 17 分钟自动同步；也可以在 Actions 页面手动 dispatch，`repos` 输入可只同步指定仓库（逗号分隔），`release_sync` 可关闭 Release/元数据同步，`asset_releases` 控制同步资产的最近 Release 数量（默认 `1`，可设 `3` 或 `all`），`max_asset_mb` 控制单资产大小上限（默认 `100`，`0` 为不限制；只想快速同步 Release 说明/小资产时设 `10`），`upload_parallel` 控制并发上传数（默认 `2`），`skip_mirror=true` 跳过仓库镜像只做 Release/元数据同步，`rebuild_releases=true` 删除并重建目标仓库的 Gitee Release（修复顺序，破坏性、会重传资产），`dry_run=true` 只打印将执行的操作不写入 Gitee。
 
 ## 本地一次性迁移
 

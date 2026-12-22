@@ -14,6 +14,10 @@ on:
         description: '同步 Release 与仓库元数据（true/false）'
         required: false
         default: 'true'
+      skip_mirror:
+        description: '跳过仓库镜像（只做 Release/元数据同步；重建 Release 顺序时避免代码推送干扰）'
+        required: false
+        default: 'false'
       asset_releases:
         description: '同步资产的最近 Release 数量（1=仅最新；3=最近 3 个；all=全部）'
         required: false
@@ -62,6 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Mirror repositories
+        if: ${{ inputs.skip_mirror != 'true' }}
         shell: bash
         run: bash scripts/sync-to-gitee.sh
       - name: Sync releases and metadata
