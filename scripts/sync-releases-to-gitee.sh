@@ -29,6 +29,16 @@ case "${RELEASE_UPLOAD_PARALLEL}" in
   ''|*[!0-9]*) RELEASE_UPLOAD_PARALLEL=1 ;;
 esac
 [[ "${RELEASE_UPLOAD_PARALLEL}" -ge 1 ]] || RELEASE_UPLOAD_PARALLEL=1
+# Gitee lists releases and picks "latest" by creation time (newest-created
+# first on the page, /releases/latest). This script processes releases in
+# ascending upstream time order so freshly created releases are ordered
+# oldest -> newest; set this to true to delete and recreate existing Gitee
+# releases when their creation order is wrong. Destructive: manual dispatch only.
+RELEASE_REBUILD_RELEASES="${RELEASE_REBUILD_RELEASES:-false}"
+case "${RELEASE_REBUILD_RELEASES}" in
+  true|1|yes|on) REBUILD_RELEASES=1 ;;
+  *) REBUILD_RELEASES=0 ;;
+esac
 
 case "${RELEASE_SYNC_DRY_RUN}" in
   true|1|yes|on) DRY_RUN=1 ;;
@@ -227,17 +237,56 @@ mirror_asset() {
   return 1
 }
 
+# Delete every Gitee release for a mirrored repository (git tags are kept).
+# Used by RELEASE_REBUILD_RELEASES to reset Gitee's creation-time ordering.
+delete_all_gitee_releases() {
+  local target_path="$1" existing id tag code failures=0
+  existing="$(list_gitee_releases "${target_path}" 2>/dev/null || true)"
+  if [[ -z "${existing}" ]]; then
+    log "no existing Gitee releases to delete for ${GITEE_ORG}/${target_path}"
+    return 0
+  fi
+  while IFS=$'\t' read -r id tag; do
+    [[ -n "${id}" ]] || continue
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log "dry-run: would delete Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id})"
+      continue
+    fi
+    code="$(curl -sS -m 60 -o /dev/null -w '%{http_code}' -X DELETE "${auth[@]}" \
+      "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${id}?access_token=${GITEE_TOKEN}" 2>/dev/null || true)"
+    case "${code}" in
+      200|204) log "deleted Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id})" ;;
+      *)
+        warn "failed to delete Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id}): HTTP ${code:-000}"
+        failures=$((failures + 1))
+        ;;
+    esac
+  done < <(printf '%s\n' "${existing}" | jq -r 'select(.id != null) | [.id, .tag_name] | @tsv' 2>/dev/null || true)
+  [[ "${failures}" -eq 0 ]]
+}
+
 sync_releases() {
   local full="$1" target_path="$2"
   local gh_releases gitee_releases release tag name body prerelease target_commitish
-  local gid existing_name existing_body asset_name asset_url asset_count recent_count
+  local gid existing_name existing_body asset_name asset_url asset_size asset_count recent_count total_releases
   local release_index=0 asset_failures=0 skipped_assets=0
 
   gh_releases="$(github_get "repos/${full}/releases?per_page=100" 2>/dev/null || true)"
   if [[ -z "${gh_releases}" || "$(jq 'length' <<<"${gh_releases}" 2>/dev/null || echo 0)" -eq 0 ]]; then
     return 0
   fi
-  gitee_releases="$(list_gitee_releases "${target_path}" 2>/dev/null || true)"
+  total_releases="$(jq '[.[] | select(.draft != true)] | length' <<<"${gh_releases}" 2>/dev/null || echo 0)"
+  if [[ "${REBUILD_RELEASES}" -eq 1 ]]; then
+    log "rebuild: resetting Gitee releases for ${GITEE_ORG}/${target_path} to restore creation order"
+    if ! delete_all_gitee_releases "${target_path}"; then
+      warn "failed to delete all Gitee releases for ${GITEE_ORG}/${target_path}; aborting rebuild for this repository"
+      return 1
+    fi
+    gitee_releases=""
+  else
+    gitee_releases="$(list_gitee_releases "${target_path}" 2>/dev/null || true)"
+  fi
+  log "processing ${total_releases} release(s) in ascending creation order (oldest first)"
 
   while IFS= read -r release; do
     [[ -n "${release}" ]] || continue
@@ -265,11 +314,11 @@ sync_releases() {
           '{tag_name:$tag, name:$name, body:$body, prerelease:$pre, target_commitish:$target}')"
         code="$(curl -sS -m 60 -o "${TMPDIR_ROOT}/release-create.json" -w '%{http_code}' \
           -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
-          "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases")"
+          "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases" 2>/dev/null || true)"
         if [[ "${code}" != "200" && "${code}" != "201" ]]; then
           local detail=""
           [[ -s "${TMPDIR_ROOT}/release-create.json" ]] && detail=" $(head -c 300 "${TMPDIR_ROOT}/release-create.json" | tr '\n' ' ')"
-          warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code}${detail}"
+          warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code:-000}${detail}"
           release_index=$((release_index + 1))
           continue
         fi
@@ -296,8 +345,9 @@ sync_releases() {
     fi
 
     # Asset mirroring: only the newest RELEASE_ASSET_RELEASES releases (or all).
+    # Releases are processed oldest -> newest, so the newest ones are at the end.
     local mirror_assets=0
-    if [[ "${RELEASE_ASSET_RELEASES}" == "all" || "${release_index}" -lt "${RELEASE_ASSET_RELEASES}" ]]; then
+    if [[ "${RELEASE_ASSET_RELEASES}" == "all" || "${release_index}" -ge $(( total_releases - RELEASE_ASSET_RELEASES )) ]]; then
       mirror_assets=1
     fi
     if [[ "${mirror_assets}" -eq 1 ]]; then
@@ -350,7 +400,7 @@ sync_releases() {
       fi
     fi
     release_index=$((release_index + 1))
-  done < <(jq -c '.[] | select(.draft != true)' <<<"${gh_releases}")
+  done < <(jq -c '[.[] | select(.draft != true)] | sort_by((.created_at // .published_at // ""), (.published_at // ""), .tag_name) | .[]' <<<"${gh_releases}")
 
   if [[ "${skipped_assets}" -gt 0 ]]; then
     warn "${skipped_assets} large asset(s) skipped for ${GITEE_ORG}/${target_path} (limit ${RELEASE_MAX_ASSET_MB} MB); upload them locally or rerun with max_asset_mb raised"
