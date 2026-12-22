@@ -104,11 +104,19 @@ selected_repos() {
 }
 
 list_gitee_releases() {
-  local target_path="$1" page=1 pagejson count
+  local target_path="$1" page=1 pagejson count attempt ok
   while :; do
     pagejson="${TMPDIR_ROOT}/gitee-releases-${target_path//\//_}-${page}.json"
-    curl -fsS -m 30 "${auth[@]}" \
-      "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases?per_page=100&page=${page}" > "${pagejson}"
+    ok=0
+    for attempt in 1 2 3 4; do
+      if curl -fsS --connect-timeout 10 -m 30 "${auth[@]}" \
+          "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases?per_page=100&page=${page}" > "${pagejson}" 2>/dev/null; then
+        ok=1
+        break
+      fi
+      sleep $((attempt * 2))
+    done
+    [[ "${ok}" -eq 1 ]] || return 1
     jq -c '.[]' "${pagejson}"
     count=$(jq 'length' "${pagejson}")
     [[ "${count}" -lt 100 ]] && break
@@ -141,9 +149,15 @@ sync_metadata() {
   fi
   log "update ${GITEE_ORG}/${target_path} metadata"
   response_file="${TMPDIR_ROOT}/metadata-patch-${target_path//\//_}.json"
-  code="$(curl -sS -m 60 -o "${response_file}" -w '%{http_code}' \
-    -X PATCH "${auth[@]}" "${json[@]}" -d "${payload}" \
-    "${GITEE_API}/repos/${GITEE_ORG}/${target_path}" 2>/dev/null || true)"
+  local attempt
+  for attempt in 1 2 3; do
+    code="$(curl -sS --connect-timeout 10 -m 30 -o "${response_file}" -w '%{http_code}' \
+      -X PATCH "${auth[@]}" "${json[@]}" -d "${payload}" \
+      "${GITEE_API}/repos/${GITEE_ORG}/${target_path}" 2>/dev/null || true)"
+    [[ "${code}" == "200" || "${code}" == "201" ]] && break
+    [[ -n "${code}" && "${code}" != "000" ]] && break
+    sleep $((attempt * 2))
+  done
   if [[ "${code}" != "200" && "${code}" != "201" ]]; then
     local detail=""
     [[ -s "${response_file}" ]] && detail=" $(head -c 300 "${response_file}" | tr '\n' ' ')"
@@ -237,11 +251,34 @@ mirror_asset() {
   return 1
 }
 
+# Delete one Gitee release by id. Gitee API requests from GitHub runners
+# occasionally hang until timeout, so retry with a short per-attempt timeout.
+gitee_delete_release() {
+  local target_path="$1" id="$2" tag="$3" attempt code
+  for attempt in 1 2 3 4; do
+    code="$(curl -sS --connect-timeout 10 -m 20 -o /dev/null -w '%{http_code}' -X DELETE "${auth[@]}" \
+      "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${id}?access_token=${GITEE_TOKEN}" 2>/dev/null || true)"
+    case "${code}" in
+      200|204) log "deleted Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id})"; return 0 ;;
+      404) log "Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id}) already absent"; return 0 ;;
+    esac
+    if [[ "${attempt}" -lt 4 ]]; then
+      log "delete attempt ${attempt} for ${GITEE_ORG}/${target_path} ${tag} failed (HTTP ${code:-000}); retrying"
+      sleep 2
+    fi
+  done
+  warn "failed to delete Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id}): HTTP ${code:-000}"
+  return 1
+}
+
 # Delete every Gitee release for a mirrored repository (git tags are kept).
 # Used by RELEASE_REBUILD_RELEASES to reset Gitee's creation-time ordering.
 delete_all_gitee_releases() {
-  local target_path="$1" existing id tag code failures=0
-  existing="$(list_gitee_releases "${target_path}" 2>/dev/null || true)"
+  local target_path="$1" existing id tag failures=0
+  if ! existing="$(list_gitee_releases "${target_path}" 2>/dev/null)"; then
+    warn "cannot list existing Gitee releases for ${GITEE_ORG}/${target_path}"
+    return 1
+  fi
   if [[ -z "${existing}" ]]; then
     log "no existing Gitee releases to delete for ${GITEE_ORG}/${target_path}"
     return 0
@@ -252,15 +289,7 @@ delete_all_gitee_releases() {
       log "dry-run: would delete Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id})"
       continue
     fi
-    code="$(curl -sS -m 60 -o /dev/null -w '%{http_code}' -X DELETE "${auth[@]}" \
-      "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${id}?access_token=${GITEE_TOKEN}" 2>/dev/null || true)"
-    case "${code}" in
-      200|204) log "deleted Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id})" ;;
-      *)
-        warn "failed to delete Gitee release ${GITEE_ORG}/${target_path} ${tag} (id=${id}): HTTP ${code:-000}"
-        failures=$((failures + 1))
-        ;;
-    esac
+    gitee_delete_release "${target_path}" "${id}" "${tag}" || failures=$((failures + 1))
   done < <(printf '%s\n' "${existing}" | jq -r 'select(.id != null) | [.id, .tag_name] | @tsv' 2>/dev/null || true)
   [[ "${failures}" -eq 0 ]]
 }
@@ -308,22 +337,37 @@ sync_releases() {
         log "dry-run: would create Gitee release ${GITEE_ORG}/${target_path} tag=${tag} name=${name}"
         gid=""
       else
-        local payload code
+        local payload code attempt create_ok=0 existing_after
         payload="$(jq -n --arg tag "${tag}" --arg name "${name}" --arg body "${body}" \
           --arg target "${target_commitish}" --argjson pre "${prerelease}" \
           '{tag_name:$tag, name:$name, body:$body, prerelease:$pre, target_commitish:$target}')"
-        code="$(curl -sS -m 60 -o "${TMPDIR_ROOT}/release-create.json" -w '%{http_code}' \
-          -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
-          "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases" 2>/dev/null || true)"
-        if [[ "${code}" != "200" && "${code}" != "201" ]]; then
-          local detail=""
-          [[ -s "${TMPDIR_ROOT}/release-create.json" ]] && detail=" $(head -c 300 "${TMPDIR_ROOT}/release-create.json" | tr '\n' ' ')"
-          warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code:-000}${detail}"
-          release_index=$((release_index + 1))
-          continue
+        for attempt in 1 2 3; do
+          code="$(curl -sS --connect-timeout 10 -m 25 -o "${TMPDIR_ROOT}/release-create.json" -w '%{http_code}' \
+            -X POST "${auth[@]}" "${json[@]}" -d "${payload}" \
+            "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases" 2>/dev/null || true)"
+          if [[ "${code}" == "200" || "${code}" == "201" ]]; then create_ok=1; break; fi
+          if [[ "${attempt}" -lt 3 ]]; then
+            log "create attempt ${attempt} for ${GITEE_ORG}/${target_path} ${tag} failed (HTTP ${code:-000}); retrying"
+            sleep 2
+          fi
+        done
+        if [[ "${create_ok}" -eq 1 ]]; then
+          gid="$(jq -r '.id // empty' "${TMPDIR_ROOT}/release-create.json")"
+          log "created Gitee release ${GITEE_ORG}/${target_path} ${tag}"
+        else
+          # A timed-out POST may still have created the release; check before failing.
+          existing_after="$(list_gitee_releases "${target_path}" 2>/dev/null | jq -r --arg t "${tag}" 'select(.tag_name == $t) | .id' | head -n1 || true)"
+          if [[ -n "${existing_after}" ]]; then
+            gid="${existing_after}"
+            log "created Gitee release ${GITEE_ORG}/${target_path} ${tag} (confirmed after timeout)"
+          else
+            local detail=""
+            [[ -s "${TMPDIR_ROOT}/release-create.json" ]] && detail=" $(head -c 300 "${TMPDIR_ROOT}/release-create.json" | tr '\n' ' ')"
+            warn "failed to create Gitee release ${GITEE_ORG}/${target_path} ${tag}: HTTP ${code:-000}${detail}"
+            release_index=$((release_index + 1))
+            continue
+          fi
         fi
-        gid="$(jq -r '.id // empty' "${TMPDIR_ROOT}/release-create.json")"
-        log "created Gitee release ${GITEE_ORG}/${target_path} ${tag}"
       fi
     else
       gid="$(jq -r '.id // empty' <<<"${existing}")"
@@ -336,8 +380,16 @@ sync_releases() {
           local payload
           payload="$(jq -n --arg name "${name}" --arg body "${body}" --argjson pre "${prerelease}" \
             '{name:$name, body:$body, prerelease:$pre}')"
-          if ! curl -fsS -m 60 -X PATCH "${auth[@]}" "${json[@]}" -d "${payload}" \
-              "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}" > /dev/null; then
+          local update_ok=0 update_attempt
+          for update_attempt in 1 2 3; do
+            if curl -fsS --connect-timeout 10 -m 30 -X PATCH "${auth[@]}" "${json[@]}" -d "${payload}" \
+                "${GITEE_API}/repos/${GITEE_ORG}/${target_path}/releases/${gid}" > /dev/null 2>&1; then
+              update_ok=1
+              break
+            fi
+            sleep $((update_attempt * 2))
+          done
+          if [[ "${update_ok}" -ne 1 ]]; then
             warn "failed to update Gitee release ${GITEE_ORG}/${target_path} ${tag}"
           fi
         fi
